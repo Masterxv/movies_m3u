@@ -4,12 +4,31 @@ on:
   schedule:
     - cron: "0 */6 * * *"
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'playlist_builder.py'
+      - 'test_playlist_builder.py'
+      - '.github/workflows/update.yml'
 
 permissions:
   contents: write
 
 jobs:
+  test-playlist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m unittest -v test_playlist_builder
+      - name: Validate committed playlist
+        run: python -c 'from pathlib import Path; from playlist_builder import validate_m3u; print("Validated entries:", validate_m3u(Path("playlist.m3u").read_text(encoding="utf-8")))'
+
   build-playlist:
+    needs: test-playlist
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -48,6 +67,9 @@ jobs:
 
       - name: Build playlist
         run: python playlist_builder.py --output playlist.m3u --append --cache .playlist_cache.json
+
+      - name: Validate generated playlist
+        run: python -c 'from pathlib import Path; from playlist_builder import validate_m3u; print("Validated entries:", validate_m3u(Path("playlist.m3u").read_text(encoding="utf-8")))'
 
       - name: Commit and push
         run: |

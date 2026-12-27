@@ -681,6 +681,40 @@ def deduplicate(movies, cache):
     return new_movies, cache
 
 
+def normalize_m3u(content):
+    """Ensure a single leading M3U header without altering entry URLs."""
+    lines = content.lstrip("\ufeff").splitlines()
+    body = [line for line in lines if line.strip() != "#EXTM3U"]
+    return "#EXTM3U\n" + "\n".join(body).strip("\n") + "\n"
+
+
+def validate_m3u(content):
+    """Validate a nonempty HTTP(S) playlist before publishing; return its entry count."""
+    lines = content.splitlines()
+    if not lines or lines[0] != "#EXTM3U" or sum(line.strip() == "#EXTM3U" for line in lines) != 1:
+        raise ValueError("Expected exactly one leading #EXTM3U header")
+    count = 0
+    pending = False
+    for line in lines[1:]:
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXTINF:"):
+            if pending:
+                raise ValueError("Playlist entry has no stream URL")
+            pending = True
+        elif line.startswith("#"):
+            continue
+        else:
+            if not pending or not re.match(r"^https?://[^\s]+$", line):
+                raise ValueError("Playlist has an invalid or unpaired stream URL")
+            pending = False
+            count += 1
+    if pending or not count:
+        raise ValueError("Playlist is empty or has an incomplete final entry")
+    return count
+
+
 def merge_with_existing(new_content, existing_file):
     """
     Append new movie entries to the existing playlist.
@@ -689,9 +723,9 @@ def merge_with_existing(new_content, existing_file):
     """
     existing_path = Path(existing_file)
     if not existing_path.exists() or existing_path.stat().st_size == 0:
-        return new_content
+        return normalize_m3u(new_content)
 
-    existing = existing_path.read_text()
+    existing = normalize_m3u(existing_path.read_text(encoding="utf-8"))
 
     # Collect existing stream URLs and (tvg-name, group-title) keys for dedup
     existing_urls = set()
@@ -751,7 +785,7 @@ def merge_with_existing(new_content, existing_file):
         appended_lines.append(url)
     appended_lines.append("")
 
-    return existing.rstrip("\n") + "\n" + "\n".join(appended_lines) + "\n"
+    return normalize_m3u(existing.rstrip("\n") + "\n" + "\n".join(appended_lines) + "\n")
 
 
 
@@ -827,12 +861,7 @@ def run(output="playlist.m3u", append=False, cache_file=DEFAULT_CACHE_FILE):
     print(f"[scraper] Found {len(movies)} movies across all pages")
 
     if not movies:
-        print("[info] No movies found -- skipping this run")
-        save_page_cache(page_cache, DEFAULT_PAGE_CACHE_FILE)
-        m3u_content = "#EXTM3U\n"
-        if append:
-            m3u_content = merge_with_existing(m3u_content, output)
-        return m3u_content
+        raise RuntimeError("No entries discovered; preserving existing playlist")
 
     # Step 3: Filter out already-processed movies using cache and existing playlist
     pending = []
@@ -841,18 +870,18 @@ def run(output="playlist.m3u", append=False, cache_file=DEFAULT_CACHE_FILE):
 
     for movie in movies:
         eid = _make_entry_id(movie["url"])
-        if eid in cache:
-            # If the movie failed in a previous run, try again after 3 days (259200 seconds)
-            cached_data = cache[eid]
-            if isinstance(cached_data, dict) and cached_data.get("failed") is True:
-                failed_at = cached_data.get("failed_at", 0)
-                if current_time - failed_at > 259200:
-                    pass # Retry this movie
-                else:
+        cached_data = cache.get(eid)
+        if isinstance(cached_data, dict):
+            # Failed lookups have a cooldown. Successful cache records are
+            # advisory: a deleted or replaced playlist must not remain empty.
+            if cached_data.get("failed") is True:
+                if current_time - cached_data.get("failed_at", 0) <= 259200:
                     continue
-            else:
-                continue
-            
+            elif append and cached_data.get("title"):
+                cached_key = (cached_data["title"], _guess_group(cached_data))
+                if cached_key in existing_keys:
+                    continue
+
         # Check against existing playlist so we don't extract duplicates
         if append:
             group = _guess_group(movie)
@@ -865,7 +894,7 @@ def run(output="playlist.m3u", append=False, cache_file=DEFAULT_CACHE_FILE):
     print(f"[dedup] {len(movies) - len(pending)} already processed, {len(pending)} pending")
 
     if not pending:
-        print("[info] All movies already in playlist -- up to date")
+        print("[info] No eligible pending entries (already listed or in retry cooldown)")
         save_page_cache(page_cache, DEFAULT_PAGE_CACHE_FILE)
         m3u_content = "#EXTM3U\n"
         if append:
@@ -883,12 +912,7 @@ def run(output="playlist.m3u", append=False, cache_file=DEFAULT_CACHE_FILE):
     print(f"[extractor] Successfully extracted {len(enriched)} streams")
 
     if not enriched:
-        print("[info] No streams extracted -- skipping this run")
-        save_page_cache(page_cache, DEFAULT_PAGE_CACHE_FILE)
-        m3u_content = "#EXTM3U\n"
-        if append:
-            m3u_content = merge_with_existing(m3u_content, output)
-        return m3u_content
+        raise RuntimeError("Pending entries produced no streams; preserving existing playlist")
 
     # Step 5: Build M3U content
     m3u_content = build_m3u(enriched, PROXY_TEMPLATE)
@@ -897,18 +921,9 @@ def run(output="playlist.m3u", append=False, cache_file=DEFAULT_CACHE_FILE):
     if append:
         m3u_content = merge_with_existing(m3u_content, output)
 
-    # Step 7: Ensure no duplicate #EXTM3U headers
-    lines = m3u_content.split("\n")
-    cleaned = []
-    extm3u_seen = False
-    for line in lines:
-        if line.strip() == "#EXTM3U":
-            if not extm3u_seen:
-                cleaned.append(line)
-                extm3u_seen = True
-        else:
-            cleaned.append(line)
-    m3u_content = "\n".join(cleaned)
+    # Step 7: Validate before updating any cache or writing the output.
+    m3u_content = normalize_m3u(m3u_content)
+    validate_m3u(m3u_content)
 
     # Step 8: Update caches
     for movie in enriched:
@@ -952,13 +967,19 @@ def main():
     )
     args = parser.parse_args()
 
-    content = run(output=args.output, append=args.append, cache_file=args.cache)
+    try:
+        content = normalize_m3u(run(output=args.output, append=args.append, cache_file=args.cache))
+        entry_count = validate_m3u(content)
+    except (ValueError, RuntimeError) as exc:
+        parser.exit(1, f"[error] {exc}\n")
 
     if args.dry_run:
         print(content)
     else:
-        Path(args.output).write_text(content)
-        entry_count = len([l for l in content.split("\n") if l.startswith("#EXTINF")])
+        output_path = Path(args.output)
+        temp_path = output_path.with_name(output_path.name + ".tmp")
+        temp_path.write_text(content, encoding="utf-8")
+        temp_path.replace(output_path)
         print(f"[done] Wrote {entry_count} entries to {args.output}")
 
 
