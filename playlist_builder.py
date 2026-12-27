@@ -1,18 +1,17 @@
 """
-playlist_builder.py — Movierulz -> IPTV Playlist Builder
-=======================================================
-Scrapes Movierulz movie listings, extracts stream URLs, and builds
-an IPTV-compatible M3U playlist compatible with OTT Navigator, TiviMate,
-VLC, and any HLS player.
+Telugu-only playlist builder: checks /category/telugu-movies-2026 on each run.
+Adds new Telugu entries to playlist_telugu.m3u and keeps existing Telugu entries.
+Never scans page 2 or later or restores older cached catalogue entries.
+Movies with an explicit Telugu label are included, including multilingual listings.
 
 Usage:
-    python playlist_builder.py                          # build and print
-    python playlist_builder.py --output playlist.m3u    # build and save
-    python playlist_builder.py --append                  # append new to existing
+    python playlist_builder.py
+    python playlist_builder.py --output playlist_telugu.m3u --append
+    python playlist_builder.py --base-url https://YOUR-CURRENT-DOMAIN
+    python playlist_builder.py --dry-run
 
-GitHub Actions:
-    The update.yml workflow runs this script on a schedule,
-    appends new movies to playlist.m3u, and commits the result.
+Requires requests. Website extraction and the original external proxy depend on
+third-party availability. Dry run does not write playlist or cache files.
 """
 
 import argparse
@@ -44,15 +43,15 @@ HEADERS = {"User-Agent": USER_AGENT}
 
 PROXY_TEMPLATE = os.environ.get(
     "PROXY_TEMPLATE",
-    "https://movierulz.babuperumana.workers.dev/proxy?url={url}",
+    "https://damp-hat-3629.gamenewin.workers.dev/proxy?url={url}",
 )
 
 MAX_LIST_PAGES = int(os.environ.get("MAX_LIST_PAGES", "500"))
 POLITE_DELAY = float(os.environ.get("POLITE_DELAY", "0.5"))
 
 # Concurrent workers for page discovery (fast, read-only)
-DISCOVERY_WORKERS = int(os.environ.get("DISCOVERY_WORKERS", "50"))
-MAX_DISCOVERY_PAGES = int(os.environ.get("MAX_DISCOVERY_PAGES", "200"))  # Cap page discovery to prevent unbounded scraping
+DISCOVERY_WORKERS = int(os.environ.get("DISCOVERY_WORKERS", "4"))
+MAX_DISCOVERY_PAGES = int(os.environ.get("MAX_DISCOVERY_PAGES", "10"))  # Cap page discovery to prevent unbounded scraping
 
 # Max movies to extract streams for per run (to stay within timeout).
 # The playlist grows incrementally over multiple runs.
@@ -60,9 +59,9 @@ MAX_STREAMS_PER_RUN = int(os.environ.get("MAX_STREAMS_PER_RUN", "100"))
 
 MOVIERULZ_DOMAINS = [
     "https://www.5movierulz.equipment",
-    "https://www.5movierulz.training",
     "https://www.5movierulz.diamonds",
-    "https://www.5movierulz.hospital",
+    "https://www.5movierulz.cfd",
+    "https://www.5movierulz.watch",
     "https://www.5movierulz.lat",
     "https://www.5movierulz.pe",
     "https://www.5movierulz.vc",
@@ -79,8 +78,8 @@ MOVIERULZ_DOMAINS = [
     "https://ww1.5movierulz.to",
 ]
 
-DEFAULT_CACHE_FILE = ".playlist_cache.json"
-DEFAULT_PAGE_CACHE_FILE = ".page_cache.json"
+DEFAULT_CACHE_FILE = ".telugu_playlist_cache.json"
+DEFAULT_PAGE_CACHE_FILE = ".telugu_page_cache.json"
 
 
 # ---------------------------------------------------------------------------
@@ -139,109 +138,80 @@ def _extract_movie_urls(html):
     return list(set(u for _, u in titles if MOVIE_URL_RE.match(u)))
 
 
-def discover_listing_pages(session, base_url, page_cache=None):
-    """
-    Find paginated movie listing pages incrementally.
 
-    Strategy:
-      1. Check cache for last discovered page (resume point)
-      2. Fetch the next batch of pages concurrently (MAX_DISCOVERY_PAGES per run)
-      3. Empty pages get marked with [] so they're not retried
-      4. Over multiple runs, all pages are discovered
-    """
-    if page_cache is None:
-        page_cache = {}
+# AUTO_DOMAIN_MEMORY_V1
+DOMAIN_STATE = Path(__file__).resolve().parent / ".miniflix-domain.json"
 
-    # Determine where to resume from
-    last_discovered = page_cache.get("_last_discovered_page", 0)
-    print(f"[scraper] Last discovered page: {last_discovered}")
+def _domain_origin(value):
+    from urllib.parse import urlsplit
+    parts = urlsplit(str(value or "").strip())
+    host = (parts.hostname or "").lower()
+    if (
+        parts.scheme not in ("http", "https")
+        or parts.username or parts.password
+        or parts.port not in (None, 80, 443)
+        or not re.fullmatch(r"(?:www\.|ww\d+\.)?[345]movierulz\.[a-z]+(?:\.[a-z]+)*", host)
+    ):
+        raise ValueError("Unexpected movie website domain")
+    return parts.scheme + "://" + host
 
-    domain = base_url
-    for _ in [1]:
-        resp = _get(session, domain)
-        if not resp or resp.status_code != 200:
+def _domain_candidates(base_url):
+    saved = None
+    try:
+        state = json.loads(DOMAIN_STATE.read_text(encoding="utf-8"))
+        saved = state.get("origin")
+    except (OSError, ValueError, AttributeError):
+        pass
+    candidates = []
+    for value in [base_url, saved, "https://www.5movierulz.services", *MOVIERULZ_DOMAINS]:
+        if not value:
             continue
+        try:
+            origin = _domain_origin(value)
+        except ValueError:
+            continue
+        if origin not in candidates:
+            candidates.append(origin)
+    return candidates
 
-        html = resp.text
 
-        # Get max linked page from pagination (usually 15-421)
-        page_nums = [
-            int(m.group(1))
-            for link in set(re.findall(r'href=["\']([^"\']*\/page\/\d+[^"\']*)["\']', html))
-            if (m := re.search(r'/page/(\d+)', link))
-        ]
-        if not page_nums:
-            print("[scraper] No pagination found")
-            return [], page_cache
+def discover_listing_pages(session, base_url, page_cache=None):
+    """Refresh the Telugu 2026 category first page only. Never resume or reuse historical listing pages."""
+    url = base_url.rstrip("/") + "/category/telugu-movies-2026"
+    response = _get(session, url)
+    if response is None or response.status_code != 200:
+        return [], {}
+    from urllib.parse import urlsplit
+    category = "/category/telugu-movies-2026"
+    try:
+        origin = _domain_origin(response.url)
+        if urlsplit(response.url).path.rstrip("/") != category:
+            response = _get(session, origin + category)
+            if response is None or response.status_code != 200:
+                return [], {}
+            origin = _domain_origin(response.url)
+        if urlsplit(response.url).path.rstrip("/") != category:
+            print("[domain] Redirect did not reach the requested category")
+            return [], {}
+    except ValueError:
+        print("[domain] Unexpected redirect destination; trying fallback")
+        return [], {}
+    url = response.url
+    # Pass fresh HTML through the existing listing parser without another GET.
+    class FetchedPage:
+        def get(self, requested_url, **kwargs):
+            if requested_url != url:
+                raise ValueError("Only the Telugu 2026 category first page is available")
+            return response
+    movies, fresh_cache = extract_movie_links(FetchedPage(), [url], {})
+    if not movies:
+        return [], {}
+    # Retain parsed metadata for this run; page history never drives discovery.
+    fresh_cache["_current_movies"] = movies
+    fresh_cache["_resolved_origin"] = origin
+    print(f"[scraper] Telugu 2026 category, first page only: {len(movies)} listings")
+    return [url], fresh_cache
 
-        max_linked = max(page_nums)
-        print(f"[scraper] Max linked page: {max_linked}")
-
-        # Determine the range to discover this run
-        # First run: fetch pages 1..max_linked + next batch
-        # Subsequent runs: resume from last_discovered + 1
-        if last_discovered == 0:
-            start_page = 1
-            end_page = start_page + MAX_DISCOVERY_PAGES - 1
-            print(f"[scraper] First run: discovering pages {start_page}-{end_page}")
-        else:
-            start_page = last_discovered + 1
-            end_page = start_page + MAX_DISCOVERY_PAGES - 1
-            print(f"[scraper] Resuming: discovering pages {start_page}-{end_page}")
-
-        # Build list of pages to fetch (include pages marked empty to retry)
-        to_fetch = []
-        
-        # Always check first 5 pages for newly added movies
-        for i in range(1, 6):
-            to_fetch.append(f"{domain}/movies/page/{i}")
-            
-        for i in range(start_page, end_page + 1):
-            url = f"{domain}/movies/page/{i}"
-            if url not in page_cache or not page_cache[url]:
-                if url not in to_fetch:
-                    to_fetch.append(url)
-
-        if not to_fetch:
-            print("[scraper] No new pages to discover")
-            # Return all known page URLs
-            final_urls = sorted([u for u in page_cache
-                                 if u.startswith(f"{domain}/movies/page/") and not u.startswith("_")])
-            return final_urls, page_cache
-
-        print(f"[scraper] Fetching {len(to_fetch)} pages concurrently...")
-
-        # Concurrent batch fetch
-        fetched = {}
-        batch_size = DISCOVERY_WORKERS
-        for i in range(0, len(to_fetch), batch_size):
-            batch = to_fetch[i:i + batch_size]
-            results = _fetch_pages_concurrent(session, batch, max_workers=DISCOVERY_WORKERS)
-            fetched.update(results)
-
-        # Process results: find last page with movies, update cache
-        last_with_content = last_discovered
-        for url, html in fetched.items():
-            if html and _page_has_movies(html):
-                page_cache[url] = _extract_movie_urls(html)
-                m = re.search(r'/movies/page/(\d+)', url)
-                if m:
-                    pg = int(m.group(1))
-                    last_with_content = max(last_with_content, pg)
-            else:
-                page_cache[url] = []
-
-        # Update resume marker
-        page_cache["_last_discovered_page"] = last_with_content
-
-        # Return all known page URLs
-        final_urls = sorted([u for u in page_cache
-                             if u.startswith(f"{domain}/movies/page/") and not u.startswith("_")])
-        print(f"[scraper] Discovery done: last page with content = {last_with_content}, total known = {len(final_urls)}")
-        return final_urls, page_cache
-
-    print("[scraper] Could not reach any Movierulz domain")
-    return [], page_cache
 # ---------------------------------------------------------------------------
 # Step 2: Extract movie page links from listing pages
 # ---------------------------------------------------------------------------
@@ -439,6 +409,14 @@ def _guess_quality(title):
 # Step 3: Extract stream URLs from movie pages
 # ---------------------------------------------------------------------------
 
+
+# SKIP_KNOWN_PLACEHOLDER_V1
+def _known_placeholder(url):
+    from urllib.parse import unquote
+    value = unquote(str(url or ""))
+    return "U3lHaVRuSE5ETFIyRzg4QlJKVU5uQT09" in value
+
+
 def extract_streams(session, movies):
     """
     For each movie page, extract the raw HLS stream URL.
@@ -492,13 +470,53 @@ def extract_streams(session, movies):
             print(f"  [skip] no player iframes found")
             continue
 
+
+        # STREAMLARE_ANCHORS_V1
+        from html import unescape
+        from html.parser import HTMLParser
+        from urllib.parse import urlsplit
+
+        class StreamButtons(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.urls = []
+
+            def handle_starttag(self, tag, attrs):
+                if tag != "a":
+                    return
+                attrs = dict(attrs)
+                if "stream-link-btn" not in attrs.get("class", "").split():
+                    return
+                href = re.sub(r"\s+", "", unescape(attrs.get("href", "")))
+                try:
+                    parts = urlsplit(href)
+                    host = (parts.hostname or "").lower()
+                    if (
+                        parts.scheme in ("http", "https")
+                        and (host == "vcdnlare.com" or host.endswith(".vcdnlare.com"))
+                        and parts.path.startswith("/v/")
+                    ):
+                        self.urls.append(href)
+                except ValueError:
+                    pass
+
+        buttons = StreamButtons()
+        buttons.feed(html)
+        iframe_urls = list(dict.fromkeys(buttons.urls + iframe_urls))
+
         stream_url = None
         for iframe_url in iframe_urls:
+            if _known_placeholder(iframe_url):
+                print("  [pending] known placeholder; trying next mirror")
+                continue
             if '.m3u8' in iframe_url or '.mp4' in iframe_url or '.mkv' in iframe_url:
-                stream_url = iframe_url
-                break
-            stream_url = _extract_from_iframe(session, iframe_url, movie["url"])
-            if stream_url:
+                candidate = iframe_url
+            else:
+                candidate = _extract_from_iframe(session, iframe_url, movie["url"])
+            if candidate and _known_placeholder(candidate):
+                print("  [pending] known placeholder; trying next mirror")
+            elif candidate:
+                stream_url = candidate
                 break
             time.sleep(POLITE_DELAY)
 
@@ -514,42 +532,70 @@ def extract_streams(session, movies):
     return results
 
 
+
 def _extract_from_iframe(session, iframe_url, referer):
-    """Try 3 regex strategies on an iframe page to find the HLS URL."""
+    """Extract media from the player; never return player HTML or hls.js."""
+    from html import unescape
+    from urllib.parse import urljoin, urlsplit
+
     try:
-        resp = session.get(
-            iframe_url,
-            headers={"User-Agent": USER_AGENT, "Referer": referer},
-            timeout=12,
+        player_url = urljoin(
+            referer,
+            re.sub(r"\s+", "", unescape(iframe_url)).replace("\\/", "/"),
         )
-        if resp.status_code != 200:
-            return None
+        resp = session.get(
+            player_url,
+            headers={"User-Agent": USER_AGENT, "Referer": referer},
+            timeout=20,
+        )
+        resp.raise_for_status()
 
-        html = resp.text
+        html_text = unescape(resp.text).replace("\\/", "/")
 
-        # Strategy 1: <source src="...">
-        m = re.search(r'<source[^>]+src=["\']([^"\']+)["\']', html)
-        if m:
-            url = m.group(1).strip()
-            if url.startswith("http"):
-                return url
+        # Streamlare's extensionless HLS URL: same extraction tested live.
+        patterns = (
+            r"""["']((?:https?:)?//[^"'<>\s]+/hls/[^"'<>\s]+)["']""",
+            r"""<source\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""",
+            r"""(?:const|var|let)\s+(?:file|source)\s*=\s*["']([^"']+)["']""",
+            r"""["'](?:file|source)["']\s*:\s*["']([^"']+)["']""",
+            r"""["']([^"'<>\s]+\.(?:m3u8|mp4|mkv|webm|mpd)(?:\?[^"'<>\s]*)?)["']""",
+        )
 
-        # Strategy 2: const source = "..."
-        m = re.search(r'(?:const|var|let)\s+source\s*=\s*["\']([^"\']+)["\']', html)
-        if m:
-            url = m.group(1).strip()
-            if url.startswith("http"):
-                return url
+        for pattern in patterns:
+            for match in re.finditer(pattern, html_text, re.IGNORECASE):
+                candidate = urljoin(resp.url, match.group(1).strip())
+                parts = urlsplit(candidate)
+                path = parts.path.lower()
+                host = (parts.hostname or "").lower()
 
-        # Strategy 3: General HLS/VCDN pattern
-        m = re.search(r'["\'](https?://[^"\']*(?:vcdn|hls|m3u8)[^"\']*)["\']', html)
-        if m:
-            return m.group(1).replace('\\/', '/')
+                if parts.scheme not in ("http", "https") or not host:
+                    continue
+                if host == "cdn.jsdelivr.net" or "hls.js" in path:
+                    continue
+                if path.endswith((
+                    ".js", ".mjs", ".css", ".html", ".htm",
+                    ".json", ".jpg", ".jpeg", ".png", ".gif", ".webp",
+                )):
+                    continue
+                if _known_placeholder(candidate):
+                    continue
+
+                if "/hls/" in path or path.endswith((
+                    ".m3u8", ".mp4", ".mkv", ".webm", ".mpd",
+                )):
+                    print("    [extract] media URL found")
+                    return candidate
+
+        if html_text.lstrip("\ufeff \r\n").startswith("#EXTM3U"):
+            return resp.url
+
+        print("    [skip] no media URL found in player")
 
     except Exception as exc:
-        print(f"    [warn] iframe error: {exc}")
+        print(f"    [warn] player extraction failed: {exc}")
 
     return None
+
 
 
 # ---------------------------------------------------------------------------
@@ -562,7 +608,7 @@ def build_m3u(movies, proxy_template):
 
     for movie in movies:
         raw_url = movie.get("stream_url", "")
-        if not raw_url:
+        if not raw_url or _known_placeholder(raw_url):
             continue
 
         proxy_url = proxy_template.replace("{url}", requests.utils.quote(raw_url, safe=""))
@@ -640,7 +686,8 @@ def get_known_page_urls(page_cache):
     """Get set of all movie URLs already seen from page scraping."""
     urls = set()
     for page_url, movie_urls in page_cache.items():
-        urls.update(movie_urls)
+        if isinstance(movie_urls, list):
+            urls.update(movie_urls)
     return urls
 
 
@@ -821,129 +868,135 @@ def _get_existing_keys(existing_file):
     return existing_keys
 
 
-def run(output="playlist.m3u", append=False, cache_file=DEFAULT_CACHE_FILE):
-    """
-    Run the full pipeline: scrape -> extract -> build M3U.
+def is_telugu(movie):
+    """Require an explicit Telugu label; unknown languages are excluded.
 
-    This is incremental:
-      - Uses page cache to skip already-scraped listing pages
-      - Only discovers up to MAX_DISCOVERY_PAGES per run (first run discovers all)
-      - Skips movies already in the entry cache
-      - Extracts streams for up to MAX_STREAMS_PER_RUN new movies
-      - Over multiple runs, the playlist grows to include all movies
+    Multi-language listings explicitly mentioning Telugu are included.
+    This checks metadata, not the actual audio tracks.
     """
-    session = requests.Session()
-    session.headers.update({"User-Agent": USER_AGENT})
+    text = " ".join(str(movie.get(k) or "") for k in ("language", "title", "url"))
+    return bool(re.search(r"(?i)(?<![a-z])telugu(?![a-z])", text))
 
-    # Load both caches
+
+def telugu_playlist(content):
+    """Filter complete M3U entry blocks, preserving per-entry player options."""
+    out = ["#EXTM3U"]
+    block = []
+
+    def flush():
+        if not block:
+            return
+        # Inspect metadata only: stream tokens/hostnames do not identify language.
+        group = re.search(r'group-title="([^"\n]*)"', block[0])
+        name = re.search(r'tvg-name="([^"\n]*)"', block[0])
+        display = re.split(r',(?=(?:[^"]*"[^"]*")*[^"]*$)', block[0], maxsplit=1)
+        metadata = " ".join([group.group(1) if group else "",
+                             name.group(1) if name else "",
+                             display[1] if len(display) > 1 else ""])
+        if is_telugu({"title": metadata}) and any(
+                line and not line.startswith("#") for line in block):
+            out.extend(block)
+
+    for raw in content.splitlines():
+        line = raw.strip()
+        if line.startswith("#EXTINF:"):
+            flush()
+            block = [line]
+        elif block and line and not line.startswith("#EXTM3U"):
+            block.append(line)
+    flush()
+    return "\n".join(out) + "\n"
+
+
+def atomic_write(path, content):
+    """Replace a file only after all new bytes have been written successfully."""
+    import tempfile
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                dir=target.parent, delete=False) as handle:
+            temp = handle.name
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, target)
+    finally:
+        if temp and os.path.exists(temp):
+            os.unlink(temp)
+
+
+def run(output="playlist_telugu.m3u", append=True,
+        cache_file=DEFAULT_CACHE_FILE, dry_run=False, base_url=None, include_pending=False,
+        preserve_existing_languages=False):
+    """Check only the Telugu 2026 category first page and append new entries."""
     cache = load_cache(cache_file)
-    page_cache = load_page_cache(DEFAULT_PAGE_CACHE_FILE)
-
-    # Step 1: Discover listing pages (uses cache to skip known pages)
-    all_listing_urls = []
-    for domain in MOVIERULZ_DOMAINS:
-        print(f"[scraper] Discovering listing pages from {domain}...")
-        try:
+    page_cache = {}  # Historical discovery state is intentionally ignored.
+    with requests.Session() as session:
+        session.headers.update(HEADERS)
+        listing_urls = []
+        for domain in _domain_candidates(base_url):
+            print(f"[scraper] Checking {domain}")
             listing_urls, page_cache = discover_listing_pages(session, domain, page_cache)
             if listing_urls:
-                all_listing_urls.extend(listing_urls)
-                print(f"[scraper] Found {len(listing_urls)} pages on {domain}")
-        except Exception as e:
-            print(f"[warn] Failed to discover pages on {domain}: {e}")
+                resolved = page_cache.pop("_resolved_origin", None)
+                if resolved and not dry_run:
+                    atomic_write(DOMAIN_STATE, json.dumps({"origin": resolved}, indent=2))
+                print(f"[domain] Successful website: {resolved or domain}")
+                break  # Mirrors contain the same catalogue.
+        if not listing_urls:
+            raise RuntimeError("No listing pages found; existing playlist left untouched. "
+                               "Try --base-url with the current website address.")
+        movies = page_cache.pop("_current_movies", [])
+        movies = [m for m in movies if is_telugu(m)]
+        for movie in movies:
+            movie["language"] = "Telugu"
+        print(f"[filter] {len(movies)} explicitly labelled Telugu listings")
+        if not movies:
+            raise RuntimeError("No explicitly labelled Telugu listings; existing playlist left untouched.")
+        now = time.time()
+        # REFRESH_EVERY_SCAN_V1: retry every movie on the first page.
+        batch = movies
+        print(f"[refresh] Extracting fresh links for {len(batch)} movies")
+        enriched = extract_streams(session, batch)
+        if not enriched:
+            print("[warn] No newly extracted stream links; checking cached current listings")
+        successes = {_make_entry_id(m["url"]): m for m in enriched}
+        cache.update(successes)
+        for movie in batch:
+            eid = _make_entry_id(movie["url"])
+            if eid not in successes:
+                previous = cache.get(eid, {})
+                if not (isinstance(previous, dict) and previous.get("stream_url")):
+                    cache[eid] = {"url": movie["url"], "failed": True, "failed_at": now}
 
-    if not all_listing_urls:
-        print("[error] No listing pages found on any domain -- is Movierulz reachable?")
-        sys.exit(1)
-        
-    listing_urls = list(set(all_listing_urls)) # optional deduplication
-
-    # Step 2: Collect movie links (uses cache for instant page loads)
-    movies, page_cache = extract_movie_links(session, listing_urls, page_cache)
-    print(f"[scraper] Found {len(movies)} movies across all pages")
-
-    if not movies:
-        raise RuntimeError("No entries discovered; preserving existing playlist")
-
-    # Step 3: Filter out already-processed movies using cache and existing playlist
-    pending = []
-    existing_keys = _get_existing_keys(output) if append else set()
-    current_time = time.time()
-
-    for movie in movies:
-        eid = _make_entry_id(movie["url"])
-        cached_data = cache.get(eid)
-        if isinstance(cached_data, dict):
-            # Failed lookups have a cooldown. Successful cache records are
-            # advisory: a deleted or replaced playlist must not remain empty.
-            if cached_data.get("failed") is True:
-                if current_time - cached_data.get("failed_at", 0) <= 259200:
-                    continue
-            elif append and cached_data.get("title"):
-                cached_key = (cached_data["title"], _guess_group(cached_data))
-                if cached_key in existing_keys:
-                    continue
-
-        # Check against existing playlist so we don't extract duplicates
-        if append:
-            group = _guess_group(movie)
-            if (movie["title"], group) in existing_keys:
-                cache[eid] = {"url": movie["url"], "failed": False, "reason": "duplicate_in_playlist"}
-                continue
-
-        pending.append(movie)
-
-    print(f"[dedup] {len(movies) - len(pending)} already processed, {len(pending)} pending")
-
-    if not pending:
-        print("[info] No eligible pending entries (already listed or in retry cooldown)")
-        save_page_cache(page_cache, DEFAULT_PAGE_CACHE_FILE)
-        m3u_content = "#EXTM3U\n"
-        if append:
-            m3u_content = merge_with_existing(m3u_content, output)
-        return m3u_content
-
-    # Prioritize 2026 movies (False/0 comes before True/1)
-    pending.sort(key=lambda m: m.get("year") != 2026)
-
-    # Step 4: Extract streams for a batch of pending movies
-    batch = pending[:MAX_STREAMS_PER_RUN]
-    print(f"[extractor] Processing batch of {len(batch)} movies (max per run: {MAX_STREAMS_PER_RUN})")
-
-    enriched = extract_streams(session, batch)
-    print(f"[extractor] Successfully extracted {len(enriched)} streams")
-
-    if not enriched:
-        raise RuntimeError("Pending entries produced no streams; preserving existing playlist")
-
-    # Step 5: Build M3U content
-    m3u_content = build_m3u(enriched, PROXY_TEMPLATE)
-
-    # Step 6: Merge with existing playlist if appending
+    # Walk the fresh category listing, not cache insertion or alphabetical order.
+    successful = []
+    for listing in movies:
+        cached = cache.get(_make_entry_id(listing["url"]), {})
+        if isinstance(cached, dict) and cached.get("stream_url") and is_telugu(cached):
+            successful.append(dict(cached, language="Telugu"))
+    content = telugu_playlist(build_m3u(successful, PROXY_TEMPLATE))
+    if not successful and not include_pending:
+        raise RuntimeError("No usable streams for current listings; existing playlist left untouched.")
     if append:
-        m3u_content = merge_with_existing(m3u_content, output)
-
-    # Step 7: Validate before updating any cache or writing the output.
-    m3u_content = normalize_m3u(m3u_content)
-    validate_m3u(m3u_content)
-
-    # Step 8: Update caches
-    for movie in enriched:
-        cache[_make_entry_id(movie["url"])] = movie
-        
-    enriched_urls = {_make_entry_id(m["url"]) for m in enriched}
-    current_time = time.time()
-    for movie in batch:
-        eid = _make_entry_id(movie["url"])
-        if eid not in enriched_urls:
-            if eid not in cache:
-                cache[eid] = {"url": movie["url"], "failed": True, "failed_at": current_time}
-            elif isinstance(cache[eid], dict) and cache[eid].get("failed") is True:
-                cache[eid]["failed_at"] = current_time
-
-    save_cache(cache, cache_file)
-    save_page_cache(page_cache, DEFAULT_PAGE_CACHE_FILE)
-
-    return m3u_content
+        content = merge_with_existing(content, output)
+    if not preserve_existing_languages:
+        content = telugu_playlist(content)
+    content = normalize_m3u(content)
+    if not dry_run:
+        # Refuse an empty overwrite, including after a website layout change.
+        if "#EXTINF:" not in content and not (include_pending and movies):
+            atomic_write(cache_file, json.dumps(cache, indent=2))
+            atomic_write(DEFAULT_PAGE_CACHE_FILE, json.dumps(page_cache, indent=2))
+            raise RuntimeError("No Telugu streams available; existing output left untouched.")
+        if not include_pending or "#EXTINF:" in content:
+            validate_m3u(content)
+        atomic_write(output, content)
+        atomic_write(cache_file, json.dumps(cache, indent=2))
+        atomic_write(DEFAULT_PAGE_CACHE_FILE, json.dumps(page_cache, indent=2))
+    return (content, movies) if include_pending else content
 
 
 def main():
@@ -951,12 +1004,12 @@ def main():
         description="Build an IPTV M3U playlist from Movierulz"
     )
     parser.add_argument(
-        "--output", "-o", default="playlist.m3u",
-        help="Output M3U file path (default: playlist.m3u)",
+        "--output", "-o", default="playlist_telugu.m3u",
+        help="Output M3U file path (default: playlist_telugu.m3u)",
     )
     parser.add_argument(
-        "--append", "-a", action="store_true",
-        help="Append new movies to existing playlist instead of overwriting",
+        "--append", "-a", action="store_true", default=True,
+        help="Append new movies to existing playlist (default)",
     )
     parser.add_argument(
         "--cache", "-c", default=DEFAULT_CACHE_FILE,
@@ -966,23 +1019,29 @@ def main():
         "--dry-run", action="store_true",
         help="Generate M3U but don't write to file",
     )
+    parser.add_argument("--base-url", help="Current website base URL (optional)")
+    parser.add_argument("--preserve-existing-languages", action="store_true",
+                        help="Keep existing non-Telugu entries while adding new Telugu entries")
     args = parser.parse_args()
 
     try:
-        content = normalize_m3u(run(output=args.output, append=args.append, cache_file=args.cache))
-        entry_count = validate_m3u(content)
-    except (ValueError, RuntimeError) as exc:
+        content = run(output=args.output, append=args.append, cache_file=args.cache,
+                      dry_run=args.dry_run, base_url=args.base_url,
+                      preserve_existing_languages=args.preserve_existing_languages)
+    except (RuntimeError, OSError, ValueError) as exc:
         parser.exit(1, f"[error] {exc}\n")
 
     if args.dry_run:
         print(content)
     else:
-        output_path = Path(args.output)
-        temp_path = output_path.with_name(output_path.name + ".tmp")
-        temp_path.write_text(content, encoding="utf-8")
-        temp_path.replace(output_path)
+        entry_count = len([l for l in content.split("\n") if l.startswith("#EXTINF")])
         print(f"[done] Wrote {entry_count} entries to {args.output}")
 
 
+# MINIFLIX_CUSTOM_URLS_SCANNER_V1
+from miniflix_custom_urls import install_scanner as _install_custom_scan
+_install_custom_scan(globals())
+
 if __name__ == "__main__":
     main()
+# PENDING_MOVIES_V1

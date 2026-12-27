@@ -46,21 +46,21 @@ class PlaylistTests(unittest.TestCase):
             self.assertEqual(builder.validate_m3u(result), 1)
             self.assertIn(entry(), result)
 
-    def test_stale_success_cache_does_not_hide_missing_entry(self):
+    def test_current_listing_refresh_preserves_existing_languages(self):
         movie = {"title": "Second", "url": "https://example.invalid/second.html", "year": 2026, "language": "Telugu"}
+        other = '#EXTINF:-1 tvg-name="Other" group-title="Movies / Tamil / 2026",Other\nhttps://example.invalid/other.m3u8\n'
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "playlist.m3u"
-            path.write_text(entry(), encoding="utf-8")
-            with patch.object(builder, "MOVIERULZ_DOMAINS", ["https://example.invalid"]), \
+            path.write_text("#EXTM3U\n" + entry() + other, encoding="utf-8")
+            with patch.object(builder, "_domain_candidates", return_value=["https://example.invalid"]), \
                  patch.object(builder, "load_cache", return_value={builder._make_entry_id(movie["url"]): movie}), \
-                 patch.object(builder, "load_page_cache", return_value={}), \
-                 patch.object(builder, "discover_listing_pages", return_value=(["page"], {})), \
-                 patch.object(builder, "extract_movie_links", return_value=([movie], {})), \
-                 patch.object(builder, "extract_streams", return_value=[dict(movie, stream_url="https://example.invalid/second.m3u8")]) as extract, \
-                 patch.object(builder, "save_cache"), patch.object(builder, "save_page_cache"):
-                result = builder.run(output=path, append=True, cache_file="unused")
+                 patch.object(builder, "discover_listing_pages", return_value=(["page"], {"_current_movies": [movie], "_resolved_origin": "https://example.invalid"})), \
+                 patch.object(builder, "extract_streams", return_value=[dict(movie, stream_url="https://example.invalid/second.m3u8")]) as extract:
+                result = builder.run(output=path, append=True, dry_run=True, preserve_existing_languages=True)
             extract.assert_called_once()
-            self.assertEqual(builder.validate_m3u(result), 2)
+            self.assertEqual(builder.validate_m3u(result), 3)
+            self.assertIn(other, result)
+            self.assertNotIn(other, builder.telugu_playlist(result))
 
     def test_pending_without_streams_fails_without_overwriting(self):
         movie = {"title": "Second", "url": "https://example.invalid/second.html", "year": 2026, "language": "Telugu"}
@@ -68,16 +68,24 @@ class PlaylistTests(unittest.TestCase):
             path = Path(directory) / "playlist.m3u"
             original = "#EXTM3U\n" + entry()
             path.write_text(original, encoding="utf-8")
-            with patch.object(builder, "MOVIERULZ_DOMAINS", ["https://example.invalid"]), \
+            with patch.object(builder, "_domain_candidates", return_value=["https://example.invalid"]), \
                  patch.object(builder, "load_cache", return_value={}), \
-                 patch.object(builder, "load_page_cache", return_value={}), \
-                 patch.object(builder, "discover_listing_pages", return_value=(["page"], {})), \
-                 patch.object(builder, "extract_movie_links", return_value=([movie], {})), \
+                 patch.object(builder, "discover_listing_pages", return_value=(["page"], {"_current_movies": [movie], "_resolved_origin": "https://example.invalid"})), \
                  patch.object(builder, "extract_streams", return_value=[]), \
-                 patch.object(builder, "save_cache"), patch.object(builder, "save_page_cache"):
-                with self.assertRaisesRegex(RuntimeError, "produced no streams"):
-                    builder.run(output=path, append=True, cache_file="unused")
+                 patch.object(builder, "atomic_write"):
+                with self.assertRaisesRegex(RuntimeError, "No usable streams"):
+                    builder.run(output=path, append=True, cache_file="unused", preserve_existing_languages=True)
             self.assertEqual(path.read_text(), original)
+
+    def test_domain_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(builder, "DOMAIN_STATE", Path(directory) / "missing.json"):
+                self.assertEqual(builder._domain_candidates("https://www.5movierulz.equipment")[0], "https://www.5movierulz.equipment")
+
+    def test_telugu_metadata_filter(self):
+        self.assertTrue(builder.is_telugu({"language": "Telugu"}))
+        self.assertTrue(builder.is_telugu({"title": "Sample Hindi Telugu"}))
+        self.assertFalse(builder.is_telugu({"language": "Tamil"}))
 
 
 if __name__ == "__main__":

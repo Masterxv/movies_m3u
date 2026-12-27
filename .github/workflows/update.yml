@@ -9,10 +9,15 @@ on:
     paths:
       - 'playlist_builder.py'
       - 'test_playlist_builder.py'
+      - 'miniflix_custom_urls.py'
       - '.github/workflows/update.yml'
 
 permissions:
   contents: write
+
+concurrency:
+  group: playlist-update-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test-playlist:
@@ -40,11 +45,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            .playlist_cache.json
-            .page_cache.json
-          key: playlist-cache-${{ github.run_id }}
+            .telugu_playlist_cache.json
+            .telugu_page_cache.json
+            .miniflix-domain.json
+          key: telugu-playlist-cache-${{ github.run_id }}
           restore-keys: |
-            playlist-cache-
+            telugu-playlist-cache-
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -66,7 +72,7 @@ jobs:
           fi
 
       - name: Build playlist
-        run: python playlist_builder.py --output playlist.m3u --append --cache .playlist_cache.json
+        run: python playlist_builder.py --output playlist.m3u --append --preserve-existing-languages --base-url https://www.5movierulz.equipment
 
       - name: Validate generated playlist
         run: python -c 'from pathlib import Path; from playlist_builder import validate_m3u; print("Validated entries:", validate_m3u(Path("playlist.m3u").read_text(encoding="utf-8")))'
